@@ -278,6 +278,7 @@ export function TrackViewerClient() {
   const [mapReady, setMapReady] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoadingElevation, setIsLoadingElevation] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const routeGeoJson = useMemo<FeatureCollection<LineString>>(
@@ -465,6 +466,14 @@ export function TrackViewerClient() {
     fitTrack(false);
   }, [fitTrack, isLoadingElevation, mapReady, track]);
 
+  useEffect(() => {
+    if (!mapReady) return;
+    const map = mapRef.current?.getMap();
+    if (!map) return;
+    const timer = window.setTimeout(() => map.resize(), 220);
+    return () => window.clearTimeout(timer);
+  }, [mapReady, panelOpen]);
+
   const elevationLabel =
     track?.elevationSource === "gpx"
       ? "из GPX"
@@ -525,16 +534,54 @@ export function TrackViewerClient() {
           )}
         </Map>
 
-        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_20%_15%,rgba(255,138,61,0.22),transparent_34%),linear-gradient(90deg,rgba(7,11,16,0.9),rgba(7,11,16,0.34)_42%,rgba(7,11,16,0.08))]" />
+        <div
+          className={`pointer-events-none absolute inset-0 transition-opacity duration-300 ${
+            panelOpen
+              ? "opacity-100 bg-[radial-gradient(circle_at_20%_15%,rgba(255,138,61,0.22),transparent_34%),linear-gradient(180deg,rgba(7,11,16,0.72),transparent_38%)] md:bg-[radial-gradient(circle_at_20%_15%,rgba(255,138,61,0.22),transparent_34%),linear-gradient(90deg,rgba(7,11,16,0.9),rgba(7,11,16,0.34)_42%,rgba(7,11,16,0.08))]"
+              : "opacity-0 md:opacity-100 md:bg-[radial-gradient(circle_at_20%_15%,rgba(255,138,61,0.22),transparent_34%),linear-gradient(90deg,rgba(7,11,16,0.9),rgba(7,11,16,0.34)_42%,rgba(7,11,16,0.08))]"
+          }`}
+        />
 
-        <div className="absolute left-4 top-4 z-10 w-[min(420px,calc(100vw-2rem))] rounded-3xl border border-white/12 bg-black/55 p-5 shadow-2xl shadow-black/40 backdrop-blur-xl md:left-6 md:top-6">
-          <p className="text-xs uppercase tracking-[0.32em] text-orange-300">3D Track Viewer</p>
-          <h1 className="mt-3 text-3xl font-semibold leading-tight text-white md:text-4xl">
-            Загрузите трек и посмотрите его на рельефе
-          </h1>
-          <p className="mt-3 text-sm leading-6 text-slate-300">
-            Поддерживаются GPX-треки и маршруты. Если в файле нет высот, они подтягиваются с
-            DEM-карты. Файл читается локально в браузере.
+        {!panelOpen && (
+          <button
+            type="button"
+            onClick={() => setPanelOpen(true)}
+            className="absolute left-4 top-4 z-20 flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-4 py-2.5 text-sm font-semibold text-white shadow-lg backdrop-blur-xl md:left-6 md:top-6"
+          >
+            <span className="text-orange-300">☰</span>
+            {track ? track.name : "Загрузить GPX"}
+          </button>
+        )}
+
+        <div
+          className={`absolute z-10 transition-all duration-300 ease-out ${
+            panelOpen
+              ? "pointer-events-auto translate-y-0 opacity-100"
+              : "pointer-events-none translate-y-4 opacity-0"
+          } inset-x-3 bottom-3 max-h-[min(68vh,560px)] w-auto overflow-y-auto rounded-3xl border border-white/12 bg-black/72 p-4 shadow-2xl shadow-black/40 backdrop-blur-xl md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:max-h-[calc(100vh-3rem)] md:w-[min(420px,calc(100vw-2rem))] md:p-5`}
+          aria-hidden={!panelOpen}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[10px] uppercase tracking-[0.28em] text-orange-300 md:text-xs md:tracking-[0.32em]">
+                3D Track Viewer
+              </p>
+              <h1 className="mt-2 text-xl font-semibold leading-tight text-white md:mt-3 md:text-3xl lg:text-4xl">
+                {track ? track.name : "Загрузите трек"}
+              </h1>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPanelOpen(false)}
+              className="shrink-0 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/16"
+              aria-label="Скрыть панель"
+            >
+              Скрыть
+            </button>
+          </div>
+
+          <p className="mt-2 text-xs leading-5 text-slate-300 md:mt-3 md:text-sm md:leading-6">
+            GPX читается локально. Если высот нет — подтягиваются с DEM-карты.
           </p>
 
           <input
@@ -562,7 +609,7 @@ export function TrackViewerClient() {
               const file = event.dataTransfer.files[0];
               if (file) void loadFile(file);
             }}
-            className={`mt-5 block w-full rounded-2xl border px-5 py-6 text-left transition ${
+            className={`mt-4 block w-full rounded-2xl border px-4 py-4 text-left transition md:mt-5 md:px-5 md:py-6 ${
               isDragging
                 ? "border-orange-300 bg-orange-300/18"
                 : "border-white/15 bg-white/8 hover:border-orange-300/70 hover:bg-white/12"
@@ -581,9 +628,8 @@ export function TrackViewerClient() {
           )}
 
           {track && (
-            <div className="mt-4 rounded-2xl border border-white/10 bg-black/35 p-4">
-              <p className="truncate text-sm font-semibold text-white">{track.name}</p>
-              <p className="mt-1 truncate text-xs text-slate-400">{track.fileName}</p>
+            <div className="mt-3 rounded-2xl border border-white/10 bg-black/35 p-3 md:mt-4 md:p-4">
+              <p className="truncate text-xs text-slate-400 md:text-sm">{track.fileName}</p>
               {isLoadingElevation && (
                 <p className="mt-3 rounded-xl border border-orange-300/25 bg-orange-400/10 px-3 py-2 text-xs text-orange-100">
                   Подтягиваем высоты с карты…
@@ -633,7 +679,7 @@ export function TrackViewerClient() {
           )}
         </div>
 
-        <div className="absolute bottom-4 right-4 z-10 rounded-2xl border border-white/10 bg-black/55 px-4 py-3 text-xs leading-5 text-slate-300 backdrop-blur-xl">
+        <div className="absolute bottom-4 right-4 z-10 hidden rounded-2xl border border-white/10 bg-black/55 px-4 py-3 text-xs leading-5 text-slate-300 backdrop-blur-xl md:block">
           <div>Колесо: масштаб</div>
           <div>ПКМ/двумя пальцами: вращение и наклон</div>
           <div>Рельеф: satellite + DEM terrain</div>
