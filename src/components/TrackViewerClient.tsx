@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { XMLParser } from "fast-xml-parser";
 import Map, { Marker, type MapRef } from "react-map-gl/maplibre";
-import type { FeatureCollection, LineString, Point } from "geojson";
+import type { FeatureCollection, LineString } from "geojson";
 import {
   fetchOpenMeteoElevations,
   interpolateElevations,
@@ -12,7 +12,7 @@ import {
 } from "@/lib/geo/elevation";
 import type { LonLat } from "@/lib/geo/math";
 import { bearingDeg, cumulativeDistances } from "@/lib/geo/math";
-import { fetchTopographicNames } from "@/lib/geo/topo-names";
+import { fetchTopographicNames, selectTopoLabels, topoLabelColor, type TopoFeature } from "@/lib/geo/topo-names";
 import "maplibre-gl/dist/maplibre-gl.css";
 
 type TrackPoint = {
@@ -52,8 +52,6 @@ const TRACK_COLORS = [
   "#fb7185",
   "#fcd34d",
 ];
-
-const EMPTY_TOPO: FeatureCollection<Point> = { type: "FeatureCollection", features: [] };
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -97,6 +95,17 @@ const baseStyle = {
       attribution: "Labels © Esri",
       maxzoom: 19,
     },
+    opentopo: {
+      type: "raster" as const,
+      tiles: [
+        "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
+        "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
+        "https://c.tile.opentopomap.org/{z}/{x}/{y}.png",
+      ],
+      tileSize: 256,
+      attribution: "© OpenTopoMap",
+      maxzoom: 17,
+    },
   },
   layers: [
     { id: "satellite", type: "raster" as const, source: "satellite" },
@@ -112,10 +121,17 @@ const baseStyle = {
       },
     },
     {
+      id: "opentopo-ref",
+      type: "raster" as const,
+      source: "opentopo",
+      minzoom: 9,
+      paint: { "raster-opacity": 0.38 },
+    },
+    {
       id: "places-ref",
       type: "raster" as const,
       source: "places",
-      paint: { "raster-opacity": 0.9 },
+      paint: { "raster-opacity": 0.85 },
     },
   ],
   sky: {
@@ -331,17 +347,18 @@ export function TrackViewerClient() {
   const [isDragging, setIsDragging] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [topoGeoJson, setTopoGeoJson] = useState<FeatureCollection<Point>>({
-    type: "FeatureCollection",
-    features: [],
-  });
+  const [topoFeatures, setTopoFeatures] = useState<TopoFeature[]>([]);
+  const [mapZoom, setMapZoom] = useState(10.8);
 
   const activeTrack = useMemo(
     () => tracks.find((track) => track.id === activeId) ?? tracks.at(-1) ?? null,
     [activeId, tracks],
   );
 
-  const displayTopoGeoJson = tracks.length ? topoGeoJson : EMPTY_TOPO;
+  const visibleTopoLabels = useMemo(
+    () => selectTopoLabels(topoFeatures, mapZoom),
+    [mapZoom, topoFeatures],
+  );
 
   const routeGeoJson = useMemo<FeatureCollection<LineString>>(
     () => ({
@@ -564,7 +581,7 @@ export function TrackViewerClient() {
     let cancelled = false;
     void fetchTopographicNames(bounds)
       .then((collection) => {
-        if (!cancelled) setTopoGeoJson(collection);
+        if (!cancelled) setTopoFeatures(collection.features as TopoFeature[]);
       })
       .catch((cause) => {
         console.warn("Topographic names fetch failed", cause);
@@ -574,77 +591,6 @@ export function TrackViewerClient() {
       cancelled = true;
     };
   }, [tracks]);
-
-  useEffect(() => {
-    if (!mapReady) return;
-    const map = mapRef.current?.getMap();
-    if (!map) return;
-
-    const syncTopoLabels = () => {
-      if (!map.isStyleLoaded()) return;
-      try {
-        const source = map.getSource("topo-names") as GeoJsonSourceLike | undefined;
-        if (source?.setData) {
-          source.setData(displayTopoGeoJson);
-        } else {
-          map.addSource("topo-names", { type: "geojson", data: displayTopoGeoJson as never });
-        }
-
-        if (!map.getLayer("topo-names-labels")) {
-          map.addLayer({
-            id: "topo-names-labels",
-            type: "symbol",
-            source: "topo-names",
-            minzoom: 9,
-            layout: {
-              "text-field": ["get", "name"],
-              "text-font": ["Open Sans Regular", "Arial Unicode MS Regular"],
-              "text-size": [
-                "match",
-                ["get", "kind"],
-                "peak",
-                13,
-                "place",
-                12,
-                "waterway",
-                11,
-                10,
-              ],
-              "text-anchor": "top",
-              "text-offset": [0, 0.4],
-              "text-max-width": 9,
-              "text-allow-overlap": false,
-            },
-            paint: {
-              "text-color": [
-                "match",
-                ["get", "kind"],
-                "peak",
-                "#fff4dc",
-                "waterway",
-                "#b8e6ff",
-                "water",
-                "#b8e6ff",
-                "#eef3f8",
-              ],
-              "text-halo-color": "#0a1218",
-              "text-halo-width": 1.4,
-            },
-          } as never);
-        }
-      } catch (syncError) {
-        console.warn("Topo labels sync deferred", syncError);
-      }
-    };
-
-    syncTopoLabels();
-    map.on("styledata", syncTopoLabels);
-    map.on("idle", syncTopoLabels);
-    return () => {
-      map.off("styledata", syncTopoLabels);
-      map.off("idle", syncTopoLabels);
-    };
-  }, [displayTopoGeoJson, mapReady]);
 
   useEffect(() => {
     if (!mapReady || !tracks.length || enrichingIds.length > 0) return;
@@ -691,8 +637,10 @@ export function TrackViewerClient() {
             const map = event.target;
             map.resize();
             map.setTerrain({ source: "terrain", exaggeration: 1.9 });
+            setMapZoom(map.getZoom());
             setMapReady(true);
           }}
+          onMove={(event) => setMapZoom(event.viewState.zoom)}
           initialViewState={{
             longitude: 33.6,
             latitude: 67.79,
@@ -742,6 +690,30 @@ export function TrackViewerClient() {
                   )}
                 </Marker>
               </Fragment>
+            );
+          })}
+          {visibleTopoLabels.map((feature) => {
+            const [lon, lat] = feature.geometry.coordinates;
+            const kind = feature.properties.kind;
+            const fontSize = kind === "peak" ? 12 : kind === "water" ? 11 : 10;
+            return (
+              <Marker
+                key={`${kind}-${feature.properties.name}-${lon.toFixed(4)}-${lat.toFixed(4)}`}
+                longitude={lon}
+                latitude={lat}
+                anchor="center"
+              >
+                <span
+                  className="pointer-events-none whitespace-nowrap font-semibold leading-none"
+                  style={{
+                    color: topoLabelColor(kind),
+                    fontSize,
+                    textShadow: "0 0 4px #000, 0 0 10px #000, 0 1px 2px #000",
+                  }}
+                >
+                  {feature.properties.name}
+                </span>
+              </Marker>
             );
           })}
         </Map>
@@ -973,7 +945,7 @@ export function TrackViewerClient() {
           <div>Колесо: масштаб</div>
           <div>ПКМ/двумя пальцами: вращение и наклон</div>
           <div>Рельеф: satellite + DEM terrain</div>
-          <div>Названия: Esri + OpenStreetMap</div>
+          <div>Названия: OpenTopoMap + OSM</div>
         </div>
       </section>
     </main>
