@@ -95,17 +95,6 @@ const baseStyle = {
       attribution: "Labels © Esri",
       maxzoom: 19,
     },
-    opentopo: {
-      type: "raster" as const,
-      tiles: [
-        "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
-        "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
-        "https://c.tile.opentopomap.org/{z}/{x}/{y}.png",
-      ],
-      tileSize: 256,
-      attribution: "© OpenTopoMap",
-      maxzoom: 17,
-    },
   },
   layers: [
     { id: "satellite", type: "raster" as const, source: "satellite" },
@@ -121,17 +110,10 @@ const baseStyle = {
       },
     },
     {
-      id: "opentopo-ref",
-      type: "raster" as const,
-      source: "opentopo",
-      minzoom: 9,
-      paint: { "raster-opacity": 0.38 },
-    },
-    {
       id: "places-ref",
       type: "raster" as const,
       source: "places",
-      paint: { "raster-opacity": 0.85 },
+      paint: { "raster-opacity": 0.55 },
     },
   ],
   sky: {
@@ -945,7 +927,7 @@ export function TrackViewerClient() {
           <div>Колесо: масштаб</div>
           <div>ПКМ/двумя пальцами: вращение и наклон</div>
           <div>Рельеф: satellite + DEM terrain</div>
-          <div>Названия: OpenTopoMap + OSM</div>
+          <div>Названия: OSM-маркеры + Esri</div>
         </div>
       </section>
     </main>
