@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { XMLParser } from "fast-xml-parser";
 import Map, { Marker, type MapRef } from "react-map-gl/maplibre";
 import type { FeatureCollection, LineString } from "geojson";
@@ -24,6 +24,8 @@ type TrackPoint = {
 type ElevationSource = "gpx" | "map" | "mixed";
 
 type LoadedTrack = {
+  id: string;
+  color: string;
   name: string;
   fileName: string;
   points: TrackPoint[];
@@ -38,6 +40,17 @@ type LoadedTrack = {
 };
 
 type GeoJsonSourceLike = { setData: (data: unknown) => void };
+
+const TRACK_COLORS = [
+  "#ffb45a",
+  "#5eead4",
+  "#93c5fd",
+  "#f472b6",
+  "#a3e635",
+  "#c4b5fd",
+  "#fb7185",
+  "#fcd34d",
+];
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -74,11 +87,7 @@ const baseStyle = {
     },
   },
   layers: [
-    {
-      id: "satellite",
-      type: "raster" as const,
-      source: "satellite",
-    },
+    { id: "satellite", type: "raster" as const, source: "satellite" },
     {
       id: "hillshade",
       type: "hillshade" as const,
@@ -150,7 +159,10 @@ function elevationCoverage(points: TrackPoint[]): number {
 
 function buildTrackStats(
   points: TrackPoint[],
-  meta: Pick<LoadedTrack, "name" | "fileName" | "startedAt" | "finishedAt" | "elevationSource">,
+  meta: Pick<
+    LoadedTrack,
+    "id" | "color" | "name" | "fileName" | "startedAt" | "finishedAt" | "elevationSource"
+  >,
 ): LoadedTrack {
   const lonLat = points.map((point) => [point.lon, point.lat] as LonLat);
   const knownElevs = points.map((point) => point.ele).filter((ele): ele is number => ele != null);
@@ -177,7 +189,12 @@ function buildTrackStats(
   };
 }
 
-function collectPointsFromGpx(xml: string, fileName: string): LoadedTrack {
+function collectPointsFromGpx(
+  xml: string,
+  fileName: string,
+  id: string,
+  color: string,
+): LoadedTrack {
   const doc = parser.parse(xml);
   const tracks = toRecordArray(doc.gpx?.trk);
   const routes = toRecordArray(doc.gpx?.rte);
@@ -207,6 +224,8 @@ function collectPointsFromGpx(xml: string, fileName: string): LoadedTrack {
   }
 
   return buildTrackStats(points, {
+    id,
+    color,
     name: names[0] ?? fileName.replace(/\.[^.]+$/, ""),
     fileName,
     startedAt: points.find((point) => point.time)?.time ?? null,
@@ -247,6 +266,8 @@ async function enrichTrackElevations(
   }));
 
   return buildTrackStats(points, {
+    id: track.id,
+    color: track.color,
     name: track.name,
     fileName: track.fileName,
     startedAt: track.startedAt,
@@ -264,6 +285,12 @@ function boundsFor(points: TrackPoint[]) {
   ] as [[number, number], [number, number]];
 }
 
+function boundsForTracks(tracks: LoadedTrack[]) {
+  const points = tracks.flatMap((track) => track.points);
+  if (!points.length) return null;
+  return boundsFor(points);
+}
+
 function routeBearing(points: TrackPoint[]): number {
   const start = points[0];
   const end = points.at(-1);
@@ -271,68 +298,158 @@ function routeBearing(points: TrackPoint[]): number {
   return bearingDeg([start.lon, start.lat], [end.lon, end.lat]) - 30;
 }
 
+function nextTrackColor(index: number) {
+  return TRACK_COLORS[index % TRACK_COLORS.length];
+}
+
 export function TrackViewerClient() {
   const mapRef = useRef<MapRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [track, setTrack] = useState<LoadedTrack | null>(null);
+  const trackCountRef = useRef(0);
+  const [tracks, setTracks] = useState<LoadedTrack[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [enrichingIds, setEnrichingIds] = useState<string[]>([]);
   const [mapReady, setMapReady] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [isLoadingElevation, setIsLoadingElevation] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const activeTrack = useMemo(
+    () => tracks.find((track) => track.id === activeId) ?? tracks.at(-1) ?? null,
+    [activeId, tracks],
+  );
 
   const routeGeoJson = useMemo<FeatureCollection<LineString>>(
     () => ({
       type: "FeatureCollection",
-      features: track
-        ? [
-            {
-              type: "Feature",
-              properties: { name: track.name },
-              geometry: {
-                type: "LineString",
-                coordinates: track.points.map((point) => [point.lon, point.lat]),
-              },
-            },
-          ]
-        : [],
+      features: tracks.map((track) => ({
+        type: "Feature",
+        properties: {
+          id: track.id,
+          name: track.name,
+          color: track.color,
+          active: track.id === activeTrack?.id ? 1 : 0,
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: track.points.map((point) => [point.lon, point.lat]),
+        },
+      })),
     }),
-    [track],
+    [activeTrack?.id, tracks],
   );
 
-  const loadFile = useCallback(async (file: File) => {
-    setError(null);
+  const enrichTrack = useCallback(async (entry: LoadedTrack) => {
+    if (elevationCoverage(entry.points) >= 0.9) return;
+
+    setEnrichingIds((prev) => [...prev, entry.id]);
     try {
-      const text = await file.text();
-      const parsed = collectPointsFromGpx(text, file.name);
-      setTrack(parsed);
-      if (elevationCoverage(parsed.points) < 0.9) {
-        setIsLoadingElevation(true);
+      const map = mapRef.current?.getMap() ?? null;
+      if (map) {
+        map.fitBounds(boundsFor(entry.points), {
+          padding: { top: 90, right: 90, bottom: 90, left: 90 },
+          pitch: 62,
+          bearing: routeBearing(entry.points),
+          duration: 0,
+        } as never);
+        await new Promise<void>((resolve) => {
+          if (!map.isMoving()) {
+            resolve();
+            return;
+          }
+          map.once("idle", () => resolve());
+        });
       }
+
+      const enriched = await enrichTrackElevations(entry, map);
+      setTracks((prev) => prev.map((track) => (track.id === entry.id ? enriched : track)));
     } catch (cause) {
-      setTrack(null);
-      setIsLoadingElevation(false);
-      setError(cause instanceof Error ? cause.message : "Не удалось прочитать файл.");
+      setError(
+        cause instanceof Error
+          ? `${entry.name}: ${cause.message}`
+          : `Не удалось подтянуть высоты для «${entry.name}».`,
+      );
+    } finally {
+      setEnrichingIds((prev) => prev.filter((id) => id !== entry.id));
     }
   }, []);
 
-  const fitTrack = useCallback(
-    (animate = true) => {
-      if (!track) return;
+  const loadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      setError(null);
+      const list = Array.from(files).filter((file) => file.name.toLowerCase().endsWith(".gpx"));
+      if (!list.length) {
+        setError("Выберите один или несколько GPX-файлов.");
+        return;
+      }
+
+      const added: LoadedTrack[] = [];
+      for (const file of list) {
+        try {
+          const text = await file.text();
+          const color = nextTrackColor(trackCountRef.current);
+          trackCountRef.current += 1;
+          const parsed = collectPointsFromGpx(text, file.name, crypto.randomUUID(), color);
+          added.push(parsed);
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : `Не удалось прочитать ${file.name}.`);
+        }
+      }
+
+      if (!added.length) return;
+
+      setTracks((prev) => [...prev, ...added]);
+      setActiveId(added.at(-1)!.id);
+
+      for (const entry of added) {
+        if (elevationCoverage(entry.points) < 0.9) {
+          await enrichTrack(entry);
+        }
+      }
+    },
+    [enrichTrack],
+  );
+
+  const removeTrack = useCallback((id: string) => {
+    setTracks((prev) => {
+      const next = prev.filter((track) => track.id !== id);
+      setActiveId((current) => {
+        if (current !== id) return current;
+        return next.at(-1)?.id ?? null;
+      });
+      return next;
+    });
+    setEnrichingIds((prev) => prev.filter((trackId) => trackId !== id));
+  }, []);
+
+  const clearTracks = useCallback(() => {
+    setTracks([]);
+    setActiveId(null);
+    setEnrichingIds([]);
+    trackCountRef.current = 0;
+  }, []);
+
+  const fitTracks = useCallback(
+    (targetTracks: LoadedTrack[], animate = true) => {
+      const bounds = boundsForTracks(targetTracks);
+      if (!bounds) return;
       const map = mapRef.current?.getMap();
       if (!map) return;
-      map.fitBounds(boundsFor(track.points), {
+
+      const bearing =
+        targetTracks.length === 1 ? routeBearing(targetTracks[0].points) : map.getBearing();
+
+      map.fitBounds(bounds, {
         padding: { top: 90, right: 90, bottom: 90, left: 90 },
         pitch: 62,
-        bearing: routeBearing(track.points),
+        bearing,
         duration: animate ? 1200 : 0,
       } as never);
     },
-    [track],
+    [],
   );
 
-  const focusStart = useCallback(() => {
-    if (!track) return;
+  const focusStart = useCallback((track: LoadedTrack) => {
     const start = track.points[0];
     mapRef.current?.flyTo({
       center: [start.lon, start.lat],
@@ -341,10 +458,9 @@ export function TrackViewerClient() {
       bearing: routeBearing(track.points),
       duration: 1000,
     });
-  }, [track]);
+  }, []);
 
-  const focusFinish = useCallback(() => {
-    if (!track) return;
+  const focusFinish = useCallback((track: LoadedTrack) => {
     const finish = track.points.at(-1);
     if (!finish) return;
     mapRef.current?.flyTo({
@@ -354,7 +470,7 @@ export function TrackViewerClient() {
       bearing: routeBearing(track.points),
       duration: 1000,
     });
-  }, [track]);
+  }, []);
 
   useEffect(() => {
     if (!mapReady) return;
@@ -382,9 +498,9 @@ export function TrackViewerClient() {
             source: "uploaded-route",
             layout: { "line-join": "round", "line-cap": "round" },
             paint: {
-              "line-color": "#ff8a3d",
-              "line-width": 12,
-              "line-opacity": 0.34,
+              "line-color": ["get", "color"],
+              "line-width": ["case", ["==", ["get", "active"], 1], 12, 8],
+              "line-opacity": ["case", ["==", ["get", "active"], 1], 0.38, 0.22],
               "line-blur": 4,
             },
           } as never);
@@ -397,9 +513,9 @@ export function TrackViewerClient() {
             source: "uploaded-route",
             layout: { "line-join": "round", "line-cap": "round" },
             paint: {
-              "line-color": "#ffb45a",
-              "line-width": 4.5,
-              "line-opacity": 1,
+              "line-color": ["get", "color"],
+              "line-width": ["case", ["==", ["get", "active"], 1], 5, 3.5],
+              "line-opacity": ["case", ["==", ["get", "active"], 1], 1, 0.82],
             },
           } as never);
         }
@@ -418,53 +534,9 @@ export function TrackViewerClient() {
   }, [mapReady, routeGeoJson]);
 
   useEffect(() => {
-    if (!mapReady || !track || !isLoadingElevation) return;
-
-    let cancelled = false;
-    const run = async () => {
-      try {
-        const map = mapRef.current?.getMap() ?? null;
-        if (map) {
-          map.fitBounds(boundsFor(track.points), {
-            padding: { top: 90, right: 90, bottom: 90, left: 90 },
-            pitch: 62,
-            bearing: routeBearing(track.points),
-            duration: 0,
-          } as never);
-          await new Promise<void>((resolve) => {
-            if (!map.isMoving()) {
-              resolve();
-              return;
-            }
-            map.once("idle", () => resolve());
-          });
-        }
-
-        const enriched = await enrichTrackElevations(track, map);
-        if (cancelled) return;
-        setTrack(enriched);
-      } catch (cause) {
-        if (cancelled) return;
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Не удалось подтянуть высоты с карты.",
-        );
-      } finally {
-        if (!cancelled) setIsLoadingElevation(false);
-      }
-    };
-
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [isLoadingElevation, mapReady, track]);
-
-  useEffect(() => {
-    if (!mapReady || !track || isLoadingElevation) return;
-    fitTrack(false);
-  }, [fitTrack, isLoadingElevation, mapReady, track]);
+    if (!mapReady || !tracks.length || enrichingIds.length > 0) return;
+    fitTracks(tracks, false);
+  }, [enrichingIds.length, fitTracks, mapReady, tracks]);
 
   useEffect(() => {
     if (!mapReady) return;
@@ -474,23 +546,26 @@ export function TrackViewerClient() {
     return () => window.clearTimeout(timer);
   }, [mapReady, panelOpen]);
 
-  const elevationLabel =
-    track?.elevationSource === "gpx"
+  const elevationLabel = activeTrack
+    ? activeTrack.elevationSource === "gpx"
       ? "из GPX"
-      : track?.elevationSource === "mixed"
+      : activeTrack.elevationSource === "mixed"
         ? "GPX + карта"
-        : track?.elevationSource === "map"
-          ? "с карты"
-          : null;
+        : "с карты"
+    : null;
 
-  const stats = [
-    { label: "Длина", value: track ? formatDistance(track.distanceM) : "—" },
-    { label: "Точек", value: track ? track.points.length.toLocaleString("ru-RU") : "—" },
-    { label: "Набор", value: track ? formatElevation(track.gainM) : "—" },
-    { label: "Сброс", value: track ? formatElevation(track.lossM) : "—" },
-    { label: "Мин. высота", value: track ? formatElevation(track.minEle) : "—" },
-    { label: "Макс. высота", value: track ? formatElevation(track.maxEle) : "—" },
-  ];
+  const activeEnriching = activeTrack ? enrichingIds.includes(activeTrack.id) : false;
+
+  const stats = activeTrack
+    ? [
+        { label: "Длина", value: formatDistance(activeTrack.distanceM) },
+        { label: "Точек", value: activeTrack.points.length.toLocaleString("ru-RU") },
+        { label: "Набор", value: formatElevation(activeTrack.gainM) },
+        { label: "Сброс", value: formatElevation(activeTrack.lossM) },
+        { label: "Мин. высота", value: formatElevation(activeTrack.minEle) },
+        { label: "Макс. высота", value: formatElevation(activeTrack.maxEle) },
+      ]
+    : [];
 
   return (
     <main className="min-h-screen bg-[#070b10] text-slate-100">
@@ -518,20 +593,44 @@ export function TrackViewerClient() {
           dragRotate
           touchPitch
         >
-          {track && (
-            <>
-              <Marker longitude={track.points[0].lon} latitude={track.points[0].lat}>
-                <div className="rounded-full border border-white/70 bg-emerald-400 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-black shadow-[0_0_18px_rgba(52,211,153,0.7)]">
-                  Старт
-                </div>
-              </Marker>
-              <Marker longitude={track.points.at(-1)!.lon} latitude={track.points.at(-1)!.lat}>
-                <div className="rounded-full border border-white/70 bg-orange-400 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-black shadow-[0_0_18px_rgba(251,146,60,0.7)]">
-                  Финиш
-                </div>
-              </Marker>
-            </>
-          )}
+          {tracks.map((track) => {
+            const isActive = track.id === activeTrack?.id;
+            const start = track.points[0];
+            const finish = track.points.at(-1);
+            if (!finish) return null;
+
+            return (
+              <Fragment key={track.id}>
+                <Marker longitude={start.lon} latitude={start.lat}>
+                  {isActive ? (
+                    <div className="rounded-full border border-white/70 bg-emerald-400 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-black shadow-[0_0_18px_rgba(52,211,153,0.7)]">
+                      Старт
+                    </div>
+                  ) : (
+                    <div
+                      className="h-3 w-3 rounded-full border-2 border-white/80 shadow-lg"
+                      style={{ backgroundColor: track.color }}
+                    />
+                  )}
+                </Marker>
+                <Marker longitude={finish.lon} latitude={finish.lat}>
+                  {isActive ? (
+                    <div
+                      className="rounded-full border border-white/70 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-black shadow-lg"
+                      style={{ backgroundColor: track.color }}
+                    >
+                      Финиш
+                    </div>
+                  ) : (
+                    <div
+                      className="h-3 w-3 rounded-full border-2 border-white/80 shadow-lg"
+                      style={{ backgroundColor: track.color, opacity: 0.85 }}
+                    />
+                  )}
+                </Marker>
+              </Fragment>
+            );
+          })}
         </Map>
 
         <div
@@ -549,7 +648,7 @@ export function TrackViewerClient() {
             className="absolute left-4 top-4 z-20 flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-4 py-2.5 text-sm font-semibold text-white shadow-lg backdrop-blur-xl md:left-6 md:top-6"
           >
             <span className="text-orange-300">☰</span>
-            {track ? track.name : "Загрузить GPX"}
+            {tracks.length ? `${tracks.length} маршр.` : "Загрузить GPX"}
           </button>
         )}
 
@@ -558,7 +657,7 @@ export function TrackViewerClient() {
             panelOpen
               ? "pointer-events-auto translate-y-0 opacity-100"
               : "pointer-events-none translate-y-4 opacity-0"
-          } inset-x-3 bottom-3 max-h-[min(68vh,560px)] w-auto overflow-y-auto rounded-3xl border border-white/12 bg-black/72 p-4 shadow-2xl shadow-black/40 backdrop-blur-xl md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:max-h-[calc(100vh-3rem)] md:w-[min(420px,calc(100vw-2rem))] md:p-5`}
+          } inset-x-3 bottom-3 max-h-[min(72vh,620px)] w-auto overflow-y-auto rounded-3xl border border-white/12 bg-black/72 p-4 shadow-2xl shadow-black/40 backdrop-blur-xl md:inset-x-auto md:bottom-auto md:left-6 md:top-6 md:max-h-[calc(100vh-3rem)] md:w-[min(420px,calc(100vw-2rem))] md:p-5`}
           aria-hidden={!panelOpen}
         >
           <div className="flex items-start justify-between gap-3">
@@ -567,7 +666,7 @@ export function TrackViewerClient() {
                 3D Track Viewer
               </p>
               <h1 className="mt-2 text-xl font-semibold leading-tight text-white md:mt-3 md:text-3xl lg:text-4xl">
-                {track ? track.name : "Загрузите трек"}
+                {tracks.length ? `${tracks.length} маршрут${tracks.length > 1 ? (tracks.length < 5 ? "а" : "ов") : ""}` : "Загрузите треки"}
               </h1>
             </div>
             <button
@@ -581,17 +680,19 @@ export function TrackViewerClient() {
           </div>
 
           <p className="mt-2 text-xs leading-5 text-slate-300 md:mt-3 md:text-sm md:leading-6">
-            GPX читается локально. Если высот нет — подтягиваются с DEM-карты.
+            Можно добавить несколько GPX. Каждый маршрут — своим цветом на карте.
           </p>
 
           <input
             ref={fileInputRef}
             type="file"
             accept=".gpx,application/gpx+xml,text/xml,application/xml"
+            multiple
             className="sr-only"
             onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void loadFile(file);
+              const files = event.target.files;
+              if (files?.length) void loadFiles(files);
+              event.target.value = "";
             }}
           />
 
@@ -606,8 +707,8 @@ export function TrackViewerClient() {
             onDrop={(event) => {
               event.preventDefault();
               setIsDragging(false);
-              const file = event.dataTransfer.files[0];
-              if (file) void loadFile(file);
+              const files = event.dataTransfer.files;
+              if (files.length) void loadFiles(files);
             }}
             className={`mt-4 block w-full rounded-2xl border px-4 py-4 text-left transition md:mt-5 md:px-5 md:py-6 ${
               isDragging
@@ -615,9 +716,11 @@ export function TrackViewerClient() {
                 : "border-white/15 bg-white/8 hover:border-orange-300/70 hover:bg-white/12"
             }`}
           >
-            <span className="block text-sm font-semibold text-white">Выбрать GPX-файл</span>
+            <span className="block text-sm font-semibold text-white">
+              {tracks.length ? "Добавить GPX" : "Выбрать GPX-файл"}
+            </span>
             <span className="mt-1 block text-xs text-slate-400">
-              или перетащите запись трека в эту область
+              один или несколько файлов, можно перетащить
             </span>
           </button>
 
@@ -627,15 +730,82 @@ export function TrackViewerClient() {
             </p>
           )}
 
-          {track && (
+          {tracks.length > 0 && (
+            <div className="mt-3 space-y-2 md:mt-4">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+                  Маршруты
+                </p>
+                <button
+                  type="button"
+                  onClick={clearTracks}
+                  className="text-xs text-slate-400 hover:text-slate-200"
+                >
+                  Очистить все
+                </button>
+              </div>
+              {tracks.map((track) => {
+                const isActive = track.id === activeTrack?.id;
+                const isEnriching = enrichingIds.includes(track.id);
+                return (
+                  <div
+                    key={track.id}
+                    className={`rounded-2xl border p-3 transition ${
+                      isActive
+                        ? "border-orange-300/40 bg-white/10"
+                        : "border-white/10 bg-black/35 hover:bg-white/8"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveId(track.id)}
+                      className="flex w-full items-start gap-3 text-left"
+                    >
+                      <span
+                        className="mt-1 h-3 w-3 shrink-0 rounded-full"
+                        style={{ backgroundColor: track.color }}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold text-white">
+                          {track.name}
+                        </span>
+                        <span className="mt-0.5 block truncate text-xs text-slate-400">
+                          {formatDistance(track.distanceM)}
+                          {isEnriching ? " · высоты…" : ""}
+                        </span>
+                      </span>
+                    </button>
+                    <div className="mt-2 flex flex-wrap gap-2 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => fitTracks([track])}
+                        className="rounded-full border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/16"
+                      >
+                        Показать
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeTrack(track.id)}
+                        className="rounded-full border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:bg-white/10"
+                      >
+                        Удалить
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {activeTrack && (
             <div className="mt-3 rounded-2xl border border-white/10 bg-black/35 p-3 md:mt-4 md:p-4">
-              <p className="truncate text-xs text-slate-400 md:text-sm">{track.fileName}</p>
-              {isLoadingElevation && (
+              <p className="truncate text-xs text-slate-400 md:text-sm">{activeTrack.fileName}</p>
+              {activeEnriching && (
                 <p className="mt-3 rounded-xl border border-orange-300/25 bg-orange-400/10 px-3 py-2 text-xs text-orange-100">
                   Подтягиваем высоты с карты…
                 </p>
               )}
-              {elevationLabel && !isLoadingElevation && (
+              {elevationLabel && !activeEnriching && (
                 <p className="mt-3 text-xs text-slate-400">Высоты: {elevationLabel}</p>
               )}
               <div className="mt-4 grid grid-cols-2 gap-2">
@@ -649,27 +819,34 @@ export function TrackViewerClient() {
                 ))}
               </div>
               <div className="mt-3 rounded-xl bg-white/8 px-3 py-2 text-xs leading-5 text-slate-300">
-                <div>Начало: {formatDate(track.startedAt)}</div>
-                <div>Финиш: {formatDate(track.finishedAt)}</div>
+                <div>Начало: {formatDate(activeTrack.startedAt)}</div>
+                <div>Финиш: {formatDate(activeTrack.finishedAt)}</div>
               </div>
               <div className="mt-4 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => fitTrack()}
+                  onClick={() => fitTracks(tracks)}
                   className="rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/16"
                 >
-                  Весь маршрут
+                  Все маршруты
                 </button>
                 <button
                   type="button"
-                  onClick={focusStart}
+                  onClick={() => fitTracks([activeTrack])}
+                  className="rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/16"
+                >
+                  Этот маршрут
+                </button>
+                <button
+                  type="button"
+                  onClick={() => focusStart(activeTrack)}
                   className="rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/16"
                 >
                   К старту
                 </button>
                 <button
                   type="button"
-                  onClick={focusFinish}
+                  onClick={() => focusFinish(activeTrack)}
                   className="rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/16"
                 >
                   К финишу
